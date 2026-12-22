@@ -110,7 +110,7 @@ export interface DnsRecord {
 
 /** The True Reach edge deployment's live state. Mirrors backend/src/edge.ts. */
 export interface EdgeStatus {
-  phase: "none" | "validating" | "deploying" | "ready" | "removing" | "failed";
+  phase: "none" | "validating" | "deploying" | "ready" | "removing" | "failed" | "expired" | "unreadable";
   stackStatus?: string;
   domain?: string;
   records: DnsRecord[];

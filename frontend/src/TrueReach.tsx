@@ -325,7 +325,37 @@ function EdgeCard(props: {
           </span>
         )}
         {edge.phase === "removing" && <span className="badge">removing…</span>}
+        {edge.phase === "expired" && <span className="badge">needs a new DNS record</span>}
+        {edge.phase === "unreadable" && <span className="badge">status unavailable</span>}
       </div>
+
+      {/* Live, 2026-12-22: both of these used to fall through to "Domain verified", with no
+          record to copy and no button — the owner could only wait for something that would
+          never come. */}
+      {edge.phase === "expired" && (
+        <>
+          <p style={{ margin: 0 }}>
+            <strong>This address isn't set up yet.</strong> {edge.failureReason} Your statistics aren't
+            affected. Get a new record, then add it at your DNS host within 72 hours.
+          </p>
+          <div>
+            <Button
+              className="btn btn-primary"
+              busyLabel="Asking AWS…"
+              onClick={() => act(() => api.edgeDeploy(edge.domain!))}
+            >
+              Get a new DNS record
+            </Button>
+          </div>
+        </>
+      )}
+      {edge.phase === "unreadable" && (
+        <div className="banner err">
+          <strong>AWS wouldn't say how far this address has got:</strong>{" "}
+          <span className="mono" style={{ fontSize: 12 }}>{edge.failureReason}</span>{" "}
+          This screen keeps trying by itself.
+        </div>
+      )}
 
       {edge.phase === "failed" && (
         <>
@@ -341,11 +371,17 @@ function EdgeCard(props: {
         </>
       )}
 
-      {edge.phase === "validating" && (
+      {edge.phase === "validating" && edge.records.length === 0 && (
+        <p style={{ margin: 0 }}>
+          <strong>AWS is preparing your DNS record.</strong> It appears here by itself, usually within a minute.
+        </p>
+      )}
+      {edge.phase === "validating" && edge.records.length > 0 && (
         <>
           <p style={{ margin: 0 }}>
-            Add this record at your DNS host to prove you own <strong>{edge.domain}</strong>. AWS checks
-            automatically — this screen moves on by itself (checks continue even if you close the app).
+            Add this record at your DNS host <strong>within 72 hours</strong> to prove you own{" "}
+            <strong>{edge.domain}</strong>. AWS checks automatically — this screen moves on by itself (checks
+            continue even if you close the app).
           </p>
           <p className="muted" style={{ margin: 0, fontSize: 12 }}>
             Already added it? DNS changes can take a few minutes (sometimes up to an hour) to become

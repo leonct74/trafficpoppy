@@ -749,6 +749,17 @@ materializes.
 
 ## 14. Status
 
+- 2026-12-22 — **An expired ownership check no longer reads as "Domain verified" (founder,
+  live: "not displaying the value to put under stats.scrutibank and stats.youord.com").** ACM
+  gives the owner 72 hours to add the validation record. After that the certificate is
+  `VALIDATION_TIMED_OUT`, a status `edgeStatusOne` didn't know, so it fell through to
+  `deploying` — which the card words as "Domain verified", with no record and no button. The
+  same fall-through hid any failed certificate read. Now, when there is no stack, the
+  certificate's state is never guessed: **`expired`** (it can never be issued: timed out,
+  failed, revoked, gone) offers "Get a new DNS record", which makes `deployEdge` delete the
+  dead certificate and request a fresh one, on the owner's click only; **`unreadable`** shows
+  AWS's own error. The validating card also states the 72 hours up front, and says the record
+  is being prepared instead of "add this record" while ACM has none to give yet.
 - 2026-08-20 — **0.2.4 BUILT — the backend is CONFINED (`backend.isolation: "strict"`,
   step 9 of `agentspoppy/docs/CONFINEMENT-MIGRATION.md`).** Backups move to
   `<dataDir>/backups` (backup.ts::backupDirFor; ~/Documents only as the old-host fallback);

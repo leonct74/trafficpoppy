@@ -155,6 +155,27 @@ describe("deployEdge — the sidecar requests the certificate ITSELF, born tagge
     expect(sent.find((c) => c instanceof RequestCertificateCommand)).toBeUndefined();
   });
 
+  it("replaces an expired certificate on the owner's click: old one deleted, new one tagged and remembered", async () => {
+    const { ctx, sent, certs } = fakeCtx({ certSeed: A, certStatus: "VALIDATION_TIMED_OUT" });
+    const r = await deployEdge(ctx, "stats.example.com", HOST);
+    expect(r.operation).toBe("REQUESTED_CERTIFICATE");
+    const del = sent.find((c) => c instanceof DeleteCertificateCommand) as DeleteCertificateCommand;
+    expect(del.input.CertificateArn).toBe(ARN_A); // leaves no trace of the dead one
+    const req = sent.find((c) => c instanceof RequestCertificateCommand) as RequestCertificateCommand;
+    expect((req.input.Tags ?? []).some((t) => t.Key === TAG_APP)).toBe(true);
+    expect(certs.rows.get("stats.example.com")).toContain("certificate/new-stats.example.com");
+  });
+
+  it("never replaces a certificate that a running address still uses", async () => {
+    const { ctx, sent } = fakeCtx({
+      certSeed: A,
+      certStatus: "EXPIRED",
+      stacks: { [stackNameFor("stats.example.com")]: readyStack("stats.example.com") },
+    });
+    expect((await deployEdge(ctx, "stats.example.com", HOST)).operation).toBe("RESUMED");
+    expect(sent.some((c) => c instanceof DeleteCertificateCommand)).toBe(false);
+  });
+
   it("adding a SECOND domain leaves the first untouched", async () => {
     const { ctx, certs } = fakeCtx({ certSeed: A });
     const r = await deployEdge(ctx, "stats.other.com", HOST);
@@ -217,11 +238,45 @@ describe("edgeStatusAll — every domain's machine, driven independently by one 
     ]);
   });
 
-  it("keeps reporting even when the ACM read fails (best-effort detail, never masks state)", async () => {
-    const { ctx } = fakeCtx({ certSeed: A });
+  it("a failed ACM read never masks a live address", async () => {
+    const { ctx } = fakeCtx({
+      certSeed: A,
+      stacks: { [stackNameFor("stats.example.com")]: readyStack("stats.example.com") },
+    });
     (ctx.acm.send as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("AccessDenied"));
     const [s] = await edgeStatusAll(ctx, HOST);
-    expect(s!.phase).toBe("deploying"); // cert exists; detail unavailable — still not gone
+    expect(s!.phase).toBe("ready");
+  });
+
+  it("with no stack, a failed ACM read says so — never 'deploying', which the UI calls verified", async () => {
+    const { ctx, sent } = fakeCtx({ certSeed: A });
+    (ctx.acm.send as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("AccessDenied"));
+    const [s] = await edgeStatusAll(ctx, HOST);
+    expect(s!.phase).toBe("unreadable");
+    expect(s!.failureReason).toMatch(/AccessDenied/);
+    expect(sent.some((c) => c instanceof CreateStackCommand)).toBe(false);
+  });
+
+  // Live, 2026-12-22 (stats.scrutibank.com, stats.youord.com): nobody added the record within
+  // ACM's 72 hours, and the card then claimed "Domain verified" forever with no record to copy.
+  it.each(["VALIDATION_TIMED_OUT", "FAILED", "EXPIRED", "REVOKED", "INACTIVE"])(
+    "a %s certificate is 'expired', not 'deploying' — and polling alone changes nothing in AWS",
+    async (certStatus) => {
+      const { ctx, sent } = fakeCtx({ certSeed: A, certStatus });
+      const [s] = await edgeStatusAll(ctx, HOST);
+      expect(s!.phase).toBe("expired");
+      expect(s!.inProgress).toBe(false);
+      expect(s!.failureReason).toBeTruthy();
+      expect(sent.every((c) => c instanceof DescribeStacksCommand || c instanceof DescribeCertificateCommand)).toBe(true);
+    },
+  );
+
+  it("a certificate that no longer exists is 'expired' too — a fresh one is the way out", async () => {
+    const { ctx } = fakeCtx({ certSeed: A });
+    (ctx.acm.send as ReturnType<typeof vi.fn>).mockRejectedValue(
+      Object.assign(new Error("gone"), { name: "ResourceNotFoundException" }),
+    );
+    expect((await edgeStatusAll(ctx, HOST))[0]!.phase).toBe("expired");
   });
 
   it("two domains report independently — one validating, one ready", async () => {

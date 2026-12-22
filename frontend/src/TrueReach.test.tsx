@@ -242,6 +242,46 @@ describe("the live edge lifecycle (unchanged by site-first)", () => {
     expect(screen.getByText(/even if you close the app/i)).toBeInTheDocument();
   });
 
+  it("says how long the owner has to add the record", async () => {
+    mocked.edgeStatus.mockResolvedValue({
+      edges: [edge({ phase: "validating", domain: "stats.ollydigital.com", inProgress: true, records: [
+        { purpose: "certificate-validation", name: "_abc.", type: "CNAME", value: "_xyz." },
+      ] })],
+    });
+    render(<TrueReach />);
+    expect(await screen.findByText(/within 72 hours/i)).toBeInTheDocument();
+  });
+
+  it("never says 'add this record' while there is no record to show yet", async () => {
+    mocked.edgeStatus.mockResolvedValue({
+      edges: [edge({ phase: "validating", domain: "stats.ollydigital.com", inProgress: true })],
+    });
+    render(<TrueReach />);
+    expect(await screen.findByText(/preparing your dns record/i)).toBeInTheDocument();
+    expect(screen.queryByText(/add this record/i)).not.toBeInTheDocument();
+  });
+
+  it("an expired check is told as it is, and one click asks for a new record (live, 2026-12-22)", async () => {
+    mocked.edgeStatus.mockResolvedValue({
+      edges: [edge({ phase: "expired", domain: "stats.ollydigital.com", failureReason: "AWS waited 72 hours." })],
+    });
+    mocked.edgeDeploy.mockResolvedValue({ operation: "REQUESTED_CERTIFICATE" });
+    render(<TrueReach />);
+    expect(await screen.findByText(/AWS waited 72 hours/)).toBeInTheDocument();
+    expect(screen.queryByText(/domain verified/i)).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /get a new dns record/i }));
+    expect(mocked.edgeDeploy).toHaveBeenCalledWith("stats.ollydigital.com");
+  });
+
+  it("an unreadable status shows the reason instead of claiming progress", async () => {
+    mocked.edgeStatus.mockResolvedValue({
+      edges: [edge({ phase: "unreadable", domain: "stats.ollydigital.com", failureReason: "AccessDenied" })],
+    });
+    render(<TrueReach />);
+    expect(await screen.findByText(/AccessDenied/)).toBeInTheDocument();
+    expect(screen.queryByText(/domain verified/i)).not.toBeInTheDocument();
+  });
+
   it("DNS record chips select as ONE unit and never show surrounding whitespace", async () => {
     mocked.edgeStatus.mockResolvedValue({
       edges: [edge({

@@ -20,6 +20,9 @@
 //        → deploying  (cert ISSUED; stack creating — advanced by the status poll itself)
 //        → ready      (stack complete; owner owes the pointing CNAME if not added)
 //   removing / failed as encountered. Clients + cert store injected → unit-testable.
+//   expired    (no stack, and the certificate can never be issued — usually ACM's 72 hours
+//               ran out before the record appeared; the owner clicks for a fresh one)
+//   unreadable (no stack, and ACM wouldn't tell us — said out loud, never shown as progress)
 
 import {
   CreateStackCommand,
@@ -63,7 +66,15 @@ export interface EdgeCtx {
   attribution: AttributionContext;
 }
 
-export type EdgePhase = "none" | "validating" | "deploying" | "ready" | "removing" | "failed";
+export type EdgePhase =
+  | "none"
+  | "validating"
+  | "deploying"
+  | "ready"
+  | "removing"
+  | "failed"
+  | "expired"
+  | "unreadable";
 
 /** A DNS record the owner must create at their DNS host (shown with a copy button). */
 export interface DnsRecord {
@@ -153,10 +164,60 @@ export async function listEdges(ctx: EdgeCtx): Promise<EdgeRecord[]> {
   return out.sort((a, b) => a.domain.localeCompare(b.domain));
 }
 
+/** What ACM says about one remembered certificate. */
+interface CertRead {
+  status?: string;
+  record?: DnsRecord;
+  /** It can never be issued now — a plain sentence saying why. */
+  dead?: string;
+  /** ACM couldn't be read at all. */
+  error?: string;
+}
+
+async function readCertificate(acm: ACMClient, arn: string): Promise<CertRead> {
+  try {
+    const cert = (await acm.send(new DescribeCertificateCommand({ CertificateArn: arn }))).Certificate;
+    const status = cert?.Status;
+    switch (status) {
+      case "VALIDATION_TIMED_OUT":
+        return { status, dead: "AWS waits 72 hours for the DNS record and didn't find it in that time." };
+      case "FAILED":
+        return { status, dead: `AWS couldn't approve this address${cert?.FailureReason ? ` (${cert.FailureReason})` : ""}.` };
+      case "EXPIRED":
+      case "REVOKED":
+      case "INACTIVE":
+        return { status, dead: "The approval AWS gave for this address is no longer valid." };
+    }
+    const rr = cert?.DomainValidationOptions?.[0]?.ResourceRecord;
+    if (status === "PENDING_VALIDATION" && rr?.Name && rr.Value) {
+      // Trimmed defensively: one leading space in a DNS name is stored as a DIFFERENT
+      // name and serves NXDOMAIN while looking normal (live lesson, 2026-08-06).
+      return {
+        status,
+        record: {
+          purpose: "certificate-validation",
+          name: rr.Name.trim(),
+          type: rr.Type ?? "CNAME",
+          value: rr.Value.trim(),
+        },
+      };
+    }
+    return { status };
+  } catch (e) {
+    const err = e as { name?: string; message?: string };
+    if (err?.name === "ResourceNotFoundException") {
+      return { dead: "The approval request for this address no longer exists in your AWS account." };
+    }
+    return { error: err?.message || err?.name || "unknown error" };
+  }
+}
+
 /**
  * Start True Reach for one more domain: request the certificate OURSELVES, tagged at
  * birth (see module header). Returns immediately; edgeStatus advances the rest.
- * Idempotent per domain; other domains are untouched.
+ * Idempotent per domain; other domains are untouched. The one exception: a certificate
+ * that can never be issued any more is replaced, so an owner who missed the 72 hours has
+ * a way forward (live, 2026-12-22). Only ever on the owner's click, never from the poll.
  */
 export async function deployEdge(
   ctx: EdgeCtx,
@@ -175,7 +236,16 @@ export async function deployEdge(
   }
 
   const existing = await listEdges(ctx);
-  if (existing.some((e) => e.domain === cleaned)) return { operation: "RESUMED" }; // idempotent re-click
+  const prior = existing.find((e) => e.domain === cleaned);
+  if (prior) {
+    const replaceable =
+      !!(await readCertificate(ctx.acm, prior.arn)).dead && !(await describeStack(ctx.cfn, prior.stackName));
+    if (!replaceable) return { operation: "RESUMED" }; // idempotent re-click
+    // Old one first: if the request below fails, the row still names a certificate that is
+    // gone, which reads as "expired" and can simply be retried. The other order could
+    // strand a certificate no row remembers (leaves-no-trace).
+    await deleteCertificate(ctx.acm, prior.arn);
+  }
 
   // Tags IN the create call — the mechanism's birth-tag condition (I3) requires it, and
   // it's what makes the cert sweepable at teardown despite living outside the stack.
@@ -184,7 +254,8 @@ export async function deployEdge(
       DomainName: cleaned,
       ValidationMethod: "DNS",
       // Same domain re-requested (e.g. after a remove) must not mint duplicate certs.
-      IdempotencyToken: createHash("sha256").update(cleaned).digest("hex").slice(0, 32),
+      // A replacement must not be answered with the one it replaces.
+      IdempotencyToken: createHash("sha256").update(prior ? `${cleaned}|${prior.arn}` : cleaned).digest("hex").slice(0, 32),
       Tags: stackTags({ ...ctx.attribution, sourceCommit: sourceCommit || undefined }),
     }),
   );
@@ -218,25 +289,11 @@ async function edgeStatusOne(
   const records: DnsRecord[] = [];
   const domain = rec.domain;
 
-  // Certificate side (best-effort detail — a hiccup here must never mask the state).
-  let certStatus: string | undefined;
-  try {
-    const d = await ctx.acm.send(new DescribeCertificateCommand({ CertificateArn: rec.arn }));
-    certStatus = d.Certificate?.Status;
-    const rr = d.Certificate?.DomainValidationOptions?.[0]?.ResourceRecord;
-    if (certStatus === "PENDING_VALIDATION" && rr?.Name && rr.Value) {
-      // Trimmed defensively: one leading space in a DNS name is stored as a DIFFERENT
-      // name and serves NXDOMAIN while looking normal (live lesson, 2026-08-06).
-      records.push({
-        purpose: "certificate-validation",
-        name: rr.Name.trim(),
-        type: rr.Type ?? "CNAME",
-        value: rr.Value.trim(),
-      });
-    }
-  } catch {
-    /* keep going with what we have */
-  }
+  // Certificate side. With a stack in place this is only detail and must never mask the
+  // stack's state; without one it IS the state, so it is never guessed at (see below).
+  const cert = await readCertificate(ctx.acm, rec.arn);
+  const certStatus = cert.status;
+  if (cert.record) records.push(cert.record);
 
   // Stack side.
   const stackStatus = stack?.StackStatus ?? "";
@@ -270,7 +327,9 @@ async function edgeStatusOne(
   else if (stackStatus === "CREATE_COMPLETE" || stackStatus === "UPDATE_COMPLETE") phase = "ready";
   else if (stack) phase = "deploying";
   else if (certStatus === "PENDING_VALIDATION") phase = "validating";
-  else phase = "deploying"; // issued-but-stack-not-yet, or describe hiccup
+  else if (cert.dead) phase = "expired";
+  else if (cert.error) phase = "unreadable";
+  else phase = "deploying"; // issued, stack not created yet
 
   // Update detection, NEVER auto-application (the owner clicks): the deployed stack is
   // behind when its template key drifted, or when a viewer plane exists that it doesn't
@@ -294,7 +353,11 @@ async function edgeStatusOne(
     failureReason:
       phase === "failed" || stackStatus.includes("ROLLBACK")
         ? await firstFailure(ctx.cfn, rec.stackName)
-        : undefined,
+        : phase === "expired"
+          ? cert.dead
+          : phase === "unreadable"
+            ? cert.error
+            : undefined,
     updateAvailable: updateAvailable || undefined,
     viewerAtEdge: (phase === "ready" && !!deployedViewerHost) || undefined,
   };
@@ -371,15 +434,21 @@ export async function removeEdge(ctx: EdgeCtx, domain?: string): Promise<{ remov
       await waitUntilStackDeleteComplete({ client: ctx.cfn, maxWaitTime: 1200 }, { StackName: rec.stackName });
       removed.push(rec.stackName);
     }
-    try {
-      await ctx.acm.send(new DeleteCertificateCommand({ CertificateArn: rec.arn }));
-      removed.push(rec.arn);
-    } catch (e) {
-      if ((e as { name?: string }).name !== "ResourceNotFoundException") throw e;
-    }
+    if (await deleteCertificate(ctx.acm, rec.arn)) removed.push(rec.arn);
     await ctx.certs.del(rec.domain);
   }
   return { removed };
+}
+
+/** Delete one certificate; already gone is success. True when this call deleted it. */
+async function deleteCertificate(acm: ACMClient, arn: string): Promise<boolean> {
+  try {
+    await acm.send(new DeleteCertificateCommand({ CertificateArn: arn }));
+    return true;
+  } catch (e) {
+    if ((e as { name?: string }).name !== "ResourceNotFoundException") throw e;
+    return false;
+  }
 }
 
 /** The root-cause event of a failed edge deploy (the rollback noise buries it). Best-effort. */
