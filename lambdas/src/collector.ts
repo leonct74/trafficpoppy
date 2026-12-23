@@ -49,6 +49,27 @@ function originOf(event: FunctionUrlEvent): string {
   return host ? `${proto}://${host}` : "";
 }
 
+/**
+ * The visitor's address — an input to the daily visitor code and nothing else; it is never
+ * stored (ingest.ts).
+ *
+ * Behind the CloudFront tier the connection comes from Amazon's own server, so `sourceIp`
+ * names that server: hashing it counted one person once per server and merged different
+ * people behind the same one (live, 2026-12-23). CloudFront appends the address it was
+ * really called from to X-Forwarded-For, so the visitor is the LAST entry once AWS's own
+ * server is set aside. Anything before it was sent by the visitor and proves nothing. On
+ * the plain Function URL the header is not believed at all: the connection is the visitor.
+ */
+function visitorIp(event: FunctionUrlEvent): string {
+  const connection = event.requestContext?.http?.sourceIp ?? "";
+  if (!event.headers?.["x-tp-host"]) return connection;
+  const chain = (event.headers["x-forwarded-for"] ?? "")
+    .split(",")
+    .map((a) => a.trim())
+    .filter((a) => a && a !== connection);
+  return chain[chain.length - 1] ?? connection;
+}
+
 function readBody(event: FunctionUrlEvent): RawEvent {
   if (!event.body) return {};
   const text = event.isBase64Encoded ? Buffer.from(event.body, "base64").toString("utf8") : event.body;
@@ -90,7 +111,7 @@ export async function handleEvent(event: FunctionUrlEvent, deps: HandlerDeps): P
         country: headers["cloudfront-viewer-country"],
       });
       if (ev) {
-        const ip = event.requestContext?.http?.sourceIp ?? "";
+        const ip = visitorIp(event);
         const ua = headers["user-agent"] ?? event.requestContext?.http?.userAgent ?? "";
         await ingest(ev, ip, ua, deps);
       }

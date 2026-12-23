@@ -106,6 +106,73 @@ describe("POST /e", () => {
   });
 });
 
+// Live, 2026-12-23: through a stats.<domain> address the connection comes from CloudFront, so
+// `sourceIp` is Amazon's server — one person was counted once per server, and different
+// people behind the same server as one.
+describe("who a visitor is, through a stats address", () => {
+  const EDGE = "130.176.1.1";
+  const visit = async (deps: ReturnType<typeof fakeDeps>, sourceIp: string, headers: Record<string, string>) =>
+    handleEvent(
+      req({
+        rawPath: "/e",
+        requestContext: { http: { method: "POST", sourceIp, userAgent: "UA" } },
+        headers: { "user-agent": "UA", ...headers },
+        body: JSON.stringify({ s: "site1", p: "/home" }),
+      }) as never,
+      deps,
+    );
+  const viaStats = (xff: string) => ({ "x-tp-host": "stats.example.com", "x-forwarded-for": xff });
+  const people = (deps: ReturnType<typeof fakeDeps>) => new Set(deps.calls.uniques.map((u) => JSON.stringify(u))).size;
+
+  it("the same person through two CloudFront servers is ONE visitor", async () => {
+    const deps = fakeDeps();
+    await visit(deps, EDGE, viaStats("9.9.9.9"));
+    await visit(deps, "130.176.2.2", viaStats("9.9.9.9"));
+    expect(people(deps)).toBe(1);
+  });
+
+  it("two people through the same CloudFront server are TWO visitors", async () => {
+    const deps = fakeDeps();
+    await visit(deps, EDGE, viaStats("9.9.9.9"));
+    await visit(deps, EDGE, viaStats("8.8.4.4"));
+    expect(people(deps)).toBe(2);
+  });
+
+  it("reads the same person whether or not AWS appended its own server to the list", async () => {
+    const deps = fakeDeps();
+    await visit(deps, EDGE, viaStats("9.9.9.9"));
+    await visit(deps, EDGE, viaStats(`9.9.9.9, ${EDGE}`));
+    expect(people(deps)).toBe(1);
+  });
+
+  it("is the same visitor as on the plain address, so switching a site doesn't recount people", async () => {
+    const deps = fakeDeps();
+    await visit(deps, "9.9.9.9", {});
+    await visit(deps, EDGE, viaStats("9.9.9.9"));
+    expect(people(deps)).toBe(1);
+  });
+
+  it("ignores addresses a visitor puts in front to look like someone else", async () => {
+    const deps = fakeDeps();
+    await visit(deps, EDGE, viaStats("9.9.9.9"));
+    await visit(deps, EDGE, viaStats(`1.1.1.1, 9.9.9.9, ${EDGE}`));
+    expect(people(deps)).toBe(1);
+  });
+
+  it("on the plain address the header is not believed at all", async () => {
+    const deps = fakeDeps();
+    await visit(deps, "9.9.9.9", {});
+    await visit(deps, "9.9.9.9", { "x-forwarded-for": "1.1.1.1" });
+    expect(people(deps)).toBe(1);
+  });
+
+  it("falls back to the connection when CloudFront's header is missing", async () => {
+    const deps = fakeDeps();
+    await visit(deps, EDGE, { "x-tp-host": "stats.example.com" });
+    expect(people(deps)).toBe(1);
+  });
+});
+
 describe("CORS + routing", () => {
   it("NEVER emits its own CORS headers — the Function URL's Cors config owns them", async () => {
     // Live lesson from the first real install: when both the handler and the URL config

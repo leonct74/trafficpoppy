@@ -106,6 +106,9 @@ Same design class as Plausible/Fathom, implemented honestly:
 
 - Lambda computes `hash = sha256(dailySalt + ip + userAgent + siteId)` **in memory**; the IP
   is never written anywhere. The hash row (conditional put) counts the visitor once per day.
+- **Whose IP:** on the plain Function URL, the connection's. Through a `stats.<domain>` address
+  the connection is CloudFront's server, so the visitor is the last `X-Forwarded-For` entry
+  after setting that server aside. Used in memory for the hash only, exactly like the other.
 - `dailySalt` is a random value in the table, **rotated and destroyed every 24 h** by the
   Lambda itself (first request of a new UTC day rotates; no scheduler needed). Yesterday's
   hashes become permanently unlinkable — cross-day tracking is cryptographically dead.
@@ -749,6 +752,14 @@ materializes.
 
 ## 14. Status
 
+- 2026-12-23 — **Unique visitors were wrong on every Advanced Stats site.** The visitor hash
+  used `requestContext.http.sourceIp`, which AWS defines as the immediate TCP connection. Behind
+  the CloudFront tier that is Amazon's edge server: one person became several visitors, and
+  different people on the same server and browser became one. Page views, countries and every
+  other counter were unaffected. Found while wording YouOrd's privacy policy, not by a test:
+  every collector test posted to the plain address. Fixed in `visitorIp()` (§4); past uniques,
+  returning visitors and per-visitor conversion counts can't be recomputed, because the
+  addresses were never stored.
 - 2026-12-22 — **An expired ownership check no longer reads as "Domain verified" (founder,
   live: "not displaying the value to put under stats.scrutibank and stats.youord.com").** ACM
   gives the owner 72 hours to add the validation record. After that the certificate is
